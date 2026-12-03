@@ -1,6 +1,6 @@
 {
   "name": "BetterVoice",
-  "version_number": "1.0.0",
+  "version_number": "1.1.1",
   "website_url": "https://github.com/YeahUniversal/BetterVoice",
   "description": "Improves Lethal Company voice chat quality, fixes delayed/missing player voice binding and hitch mic resets, and adds direct Steam SDR P2P voice between modded peers.",
   "dependencies": [

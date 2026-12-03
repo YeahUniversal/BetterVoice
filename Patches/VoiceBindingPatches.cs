@@ -62,6 +62,14 @@ internal static class VoiceBindingPatches
                 startTracking2,
                 postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(NfgoPlayerStartTrackingPostfix)));
         }
+
+        var netPlayerJoined = AccessTools.Method(typeof(DissonanceComms), "Net_PlayerJoined");
+        if (netPlayerJoined != null)
+        {
+            harmony.Patch(
+                netPlayerJoined,
+                postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(DissonancePlayerJoinedPostfix)));
+        }
     }
 
     private static bool RefreshPlayerVoicePlaybackObjectsPrefix(StartOfRound __instance)
@@ -216,5 +224,47 @@ internal static class VoiceBindingPatches
 
         StartOfRound.Instance.RefreshPlayerVoicePlaybackObjects();
         StartOfRound.Instance.UpdatePlayerVoiceEffects();
+    }
+
+    private static void DissonancePlayerJoinedPostfix()
+    {
+        if (!Plugin.FixVoiceBindingAndRejoin.Value || StartOfRound.Instance == null)
+        {
+            return;
+        }
+
+        StartOfRound.Instance.RefreshPlayerVoicePlaybackObjects();
+        StartOfRound.Instance.UpdatePlayerVoiceEffects();
+    }
+
+    internal static void ForceRebindAndResetAllVoices()
+    {
+        int resetCount = 0;
+        var comms = Object.FindObjectOfType<DissonanceComms>();
+        if (comms != null)
+        {
+            foreach (var playerState in comms.Players)
+            {
+                if (playerState == null || playerState.IsLocalPlayer)
+                {
+                    continue;
+                }
+
+                if (playerState.Playback is Dissonance.Audio.Playback.VoicePlayback playback)
+                {
+                    playback.ForceReset();
+                    resetCount++;
+                }
+            }
+        }
+
+        if (StartOfRound.Instance != null)
+        {
+            StartOfRound.Instance.RefreshPlayerVoicePlaybackObjects();
+            StartOfRound.Instance.UpdatePlayerVoiceEffects();
+        }
+
+        Networking.SteamP2PVoiceManager.Instance?.BroadcastHelloNow();
+        Plugin.Logger.LogInfo($"Forced voice rebind and reset ({resetCount} playback stream(s) reset).");
     }
 }

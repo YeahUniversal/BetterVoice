@@ -38,7 +38,10 @@ All settings are available in **LethalConfig** (most apply immediately without r
 | `OpusBitrateKbps` | `48` | Outgoing Opus bitrate in kbps (`16–96`). Vanilla Medium is `17`. |
 | `FrameSize` | `Small_20ms` | Opus frame size (`Tiny_10ms`, `Small_20ms`, `Medium_40ms_Vanilla`, `Large_60ms`). Applies on lobby join/host. |
 | `ForwardErrorCorrection` | `true` | Enables Opus in-band FEC to recover lost packets. |
+| `OpusFecPacketLossFloorPercent` | `15` | Minimum expected packet loss (%) passed to Opus so in-band FEC stays active even when your own incoming loss is 0%. |
 | `NoiseSuppression` | `Moderate` | WebRTC noise suppression (`Disabled`, `Low`, `Moderate`, `High`, `VeryHigh`). |
+| `VadSensitivity` | `MediumSensitivity` | Voice Activity Detection aggressiveness (`LowSensitivity` keeps mic open easiest; `VeryHighSensitivity` rejects more noise). |
+| `VoiceActivationHangTimeMs` | `350` | How long (ms) Voice Activation stays open after speech pauses (`150–1000`, vanilla `150`). |
 | `BackgroundNoiseRemovalRNNoise` | `false` | Enables Dissonance's built-in RNNoise neural background removal. |
 | `BackgroundNoiseRemovalStrength` | `0.65` | RNNoise wet mix (`0.0–1.0`). |
 
@@ -55,15 +58,24 @@ All settings are available in **LethalConfig** (most apply immediately without r
 | `FixVoiceBindingAndRejoin` | `true` | Fixes the 12s delay, `RefreshPlayerVoicePlaybackObjects` skip bug, and disconnect cleanup. |
 | `PreventHitchMicReset` | `true` | Stops `FrameSkipDetector` from resetting mic capture on FPS hitches `< 2s`. |
 | `DisableTransportNagle` | `true` | Flushes `FacepunchTransport` unreliable packets with `SendType.NoNagle`. |
+| `MinJitterBufferMs` | `80` | Minimum playback jitter buffer (ms, `30–250`) to absorb jitter and give Opus FEC lookahead room. |
+| `Force Rebind & Reset Voices` | Button | Rebinds player voice objects, resets stuck playback streams, and re-syncs P2P handshakes in-game. |
 
 ### 4. Steam P2P Voice
 | Setting | Default | Description |
 | --- | --- | --- |
 | `EnableSteamP2PVoice` | `true` | Direct Steam SDR P2P voice between modded peers with automatic vanilla fallback. |
 | `P2PVirtualPort` | `77` | `SteamNetworkingSockets` virtual port (`1–255`). Modded peers must match. |
-| `P2PImmediateSend` | `true` | Sends P2P voice packets with `NoNagle \| NoDelay` for minimal latency. |
+| `P2PImmediateSend` | `false` | Adds `NoDelay` on top of `NoNagle` (leave `false` for stability; `NoDelay` drops packets during Steam SDR relay handoffs). |
 | `LogP2PEvents` | `false` | Logs P2P connections and bindings to the BepInEx console for debugging. |
 | `Reconnect P2P Peers` | Button | Refreshes direct P2P tunnels for the current Steam lobby. |
+
+### 5. Diagnostics
+| Setting | Default | Description |
+| --- | --- | --- |
+| `EnableDissonanceWarnings` | `false` | Surfaces Dissonance's internal warnings (late packets, desync, oversized buffers, mic stops) in `LogOutput.log`. |
+| `PeriodicVoiceStatsIntervalSec` | `0` | Logs a per-player voice health snapshot every N seconds (`0` = disabled, `0–60`). |
+| `Dump Voice Diagnostics Now` | Button | Immediately logs every player's voice binding, route (P2P vs HostRelay), ping, quality, packet loss, jitter, and filter state. |
 
 ## Building from Source
 

@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
+using BetterVoice.Diagnostics;
 using BetterVoice.Networking;
+using BetterVoice.Patches;
 using Dissonance.Audio.Capture;
 using LethalConfig;
 using LethalConfig.ConfigItems;
@@ -15,7 +17,7 @@ internal static class LethalConfigCompat
         var assembly = typeof(Plugin).Assembly;
 
         LethalConfigManager.SetModDescription(
-            "Fixes Lethal Company voice chat quality, delayed/missing player voice binding, hitch mic resets, transport Nagle buffering, and optionally routes voice directly over Steam SDR P2P between modded peers.");
+            "Fixes Lethal Company voice chat quality, audio holes (Opus FEC & jitter buffer), delayed/missing player binding, hitch mic resets, transport Nagle buffering, and routes voice directly over Steam SDR P2P between modded peers.");
 
         // 1. Audio Quality
         LethalConfigManager.AddConfigItem(new IntSliderConfigItem(Plugin.OpusBitrateKbps, new IntSliderOptions
@@ -35,8 +37,27 @@ internal static class LethalConfigCompat
             RequiresRestart = false
         }), assembly);
 
+        LethalConfigManager.AddConfigItem(new IntSliderConfigItem(Plugin.OpusFecPacketLossFloorPercent, new IntSliderOptions
+        {
+            Min = 0,
+            Max = 50,
+            RequiresRestart = false
+        }), assembly);
+
         LethalConfigManager.AddConfigItem(new EnumDropDownConfigItem<NoiseSuppressionLevels>(Plugin.NoiseSuppression, new EnumDropDownOptions
         {
+            RequiresRestart = false
+        }), assembly);
+
+        LethalConfigManager.AddConfigItem(new EnumDropDownConfigItem<VadSensitivityLevels>(Plugin.VadSensitivity, new EnumDropDownOptions
+        {
+            RequiresRestart = false
+        }), assembly);
+
+        LethalConfigManager.AddConfigItem(new IntSliderConfigItem(Plugin.VoiceActivationHangTimeMs, new IntSliderOptions
+        {
+            Min = 150,
+            Max = 1000,
             RequiresRestart = false
         }), assembly);
 
@@ -88,6 +109,20 @@ internal static class LethalConfigCompat
             RequiresRestart = false
         }), assembly);
 
+        LethalConfigManager.AddConfigItem(new IntSliderConfigItem(Plugin.MinJitterBufferMs, new IntSliderOptions
+        {
+            Min = 30,
+            Max = 250,
+            RequiresRestart = false
+        }), assembly);
+
+        LethalConfigManager.AddConfigItem(new GenericButtonConfigItem(
+            "3. Stability & Binding Fixes",
+            "Force Rebind & Reset Voices",
+            "Rebinds all player voice objects, resets stuck playback streams, and re-syncs P2P handshakes without leaving the lobby.",
+            "Reset Voices",
+            VoiceBindingPatches.ForceRebindAndResetAllVoices), assembly);
+
         // 4. Steam P2P Voice
         LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(Plugin.EnableSteamP2PVoice, new BoolCheckBoxOptions
         {
@@ -117,5 +152,25 @@ internal static class LethalConfigCompat
             "Re-scans the current Steam lobby and refreshes direct P2P voice tunnels.",
             "Reconnect",
             () => SteamP2PVoiceManager.Instance?.ForceRefreshConnections()), assembly);
+
+        // 5. Diagnostics
+        LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(Plugin.EnableDissonanceWarnings, new BoolCheckBoxOptions
+        {
+            RequiresRestart = false
+        }), assembly);
+
+        LethalConfigManager.AddConfigItem(new IntSliderConfigItem(Plugin.PeriodicVoiceStatsIntervalSec, new IntSliderOptions
+        {
+            Min = 0,
+            Max = 60,
+            RequiresRestart = false
+        }), assembly);
+
+        LethalConfigManager.AddConfigItem(new GenericButtonConfigItem(
+            "5. Diagnostics",
+            "Dump Voice Diagnostics Now",
+            "Logs a full snapshot of every player's voice binding, route (P2P vs HostRelay), ping, packet loss, jitter, and audio state to LogOutput.log.",
+            "Dump Stats",
+            () => VoiceDiagnostics.DumpSnapshot("Manual Button")), assembly);
     }
 }

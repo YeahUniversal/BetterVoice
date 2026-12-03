@@ -3,12 +3,12 @@ using BepInEx;
 using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BetterVoice.Diagnostics;
 using BetterVoice.Networking;
 using BetterVoice.Patches;
 using Dissonance;
 using Dissonance.Audio.Capture;
 using HarmonyLib;
-using UnityEngine;
 
 namespace BetterVoice;
 
@@ -32,7 +32,10 @@ public sealed class Plugin : BaseUnityPlugin
     internal static ConfigEntry<int> OpusBitrateKbps { get; private set; }
     internal static ConfigEntry<VoiceFrameSizeOption> FrameSize { get; private set; }
     internal static ConfigEntry<bool> ForwardErrorCorrection { get; private set; }
+    internal static ConfigEntry<int> OpusFecPacketLossFloorPercent { get; private set; }
     internal static ConfigEntry<NoiseSuppressionLevels> NoiseSuppression { get; private set; }
+    internal static ConfigEntry<VadSensitivityLevels> VadSensitivity { get; private set; }
+    internal static ConfigEntry<int> VoiceActivationHangTimeMs { get; private set; }
     internal static ConfigEntry<bool> BackgroundNoiseRemovalRNNoise { get; private set; }
     internal static ConfigEntry<float> BackgroundNoiseRemovalStrength { get; private set; }
 
@@ -45,12 +48,17 @@ public sealed class Plugin : BaseUnityPlugin
     internal static ConfigEntry<bool> FixVoiceBindingAndRejoin { get; private set; }
     internal static ConfigEntry<bool> PreventHitchMicReset { get; private set; }
     internal static ConfigEntry<bool> DisableTransportNagle { get; private set; }
+    internal static ConfigEntry<int> MinJitterBufferMs { get; private set; }
 
     // 4. Steam P2P Voice (Direct Steam Datagram Relay tunnel)
     internal static ConfigEntry<bool> EnableSteamP2PVoice { get; private set; }
     internal static ConfigEntry<int> P2PVirtualPort { get; private set; }
     internal static ConfigEntry<bool> P2PImmediateSend { get; private set; }
     internal static ConfigEntry<bool> LogP2PEvents { get; private set; }
+
+    // 5. Diagnostics
+    internal static ConfigEntry<bool> EnableDissonanceWarnings { get; private set; }
+    internal static ConfigEntry<int> PeriodicVoiceStatsIntervalSec { get; private set; }
 
     private Harmony _harmony;
 
@@ -71,10 +79,12 @@ public sealed class Plugin : BaseUnityPlugin
             }
         }
 
+        VoiceDiagnostics.ApplyDissonanceLogLevels();
         SteamP2PVoiceManager.EnsureInitialized();
 
         _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
         AudioQualityPatches.ApplyPatches(_harmony);
+        PlaybackPatches.ApplyPatches(_harmony);
         AudioFilterPatches.ApplyPatches(_harmony);
         CapturePatches.ApplyPatches(_harmony);
         TransportPatches.ApplyPatches(_harmony);
@@ -111,13 +121,35 @@ public sealed class Plugin : BaseUnityPlugin
             "1. Audio Quality",
             "ForwardErrorCorrection",
             true,
-            "Enables Opus in-band Forward Error Correction (FEC) to recover from occasional dropped voice packets.");
+            "Enables Opus in-band Forward Error Correction (FEC) to reconstruct lost voice packets without audible holes.");
+
+        OpusFecPacketLossFloorPercent = Config.Bind(
+            "1. Audio Quality",
+            "OpusFecPacketLossFloorPercent",
+            15,
+            new ConfigDescription(
+                "Minimum expected packet loss (%) passed to Opus so in-band FEC stays active even when your own incoming loss is 0%. Helps eliminate holes for listeners on lossy Wi-Fi/relays.",
+                new AcceptableValueRange<int>(0, 50)));
 
         NoiseSuppression = Config.Bind(
             "1. Audio Quality",
             "NoiseSuppression",
             NoiseSuppressionLevels.Moderate,
             "WebRTC microphone noise suppression level. Lower or disable if your voice sounds robotic.");
+
+        VadSensitivity = Config.Bind(
+            "1. Audio Quality",
+            "VadSensitivity",
+            VadSensitivityLevels.MediumSensitivity,
+            "Voice Activity Detection aggressiveness. Lower keeps the mic open more easily for quiet voices; higher rejects more background noise.");
+
+        VoiceActivationHangTimeMs = Config.Bind(
+            "1. Audio Quality",
+            "VoiceActivationHangTimeMs",
+            350,
+            new ConfigDescription(
+                "How long (ms) Voice Activation stays open after speech pauses before closing the channel (Vanilla = 150ms). Higher prevents words/sentences from getting chopped.",
+                new AcceptableValueRange<int>(150, 1000)));
 
         BackgroundNoiseRemovalRNNoise = Config.Bind(
             "1. Audio Quality",
@@ -173,6 +205,14 @@ public sealed class Plugin : BaseUnityPlugin
             true,
             "Forces FacepunchTransport to flush unreliable Netcode/voice packets with SendType.NoNagle instead of buffering them.");
 
+        MinJitterBufferMs = Config.Bind(
+            "3. Stability & Binding Fixes",
+            "MinJitterBufferMs",
+            80,
+            new ConfigDescription(
+                "Minimum playback jitter buffer (ms) before playing a remote speaker's stream. Prevents brief network/FPS jitter from causing audio holes and gives Opus FEC room to recover lost packets.",
+                new AcceptableValueRange<int>(30, 250)));
+
         EnableSteamP2PVoice = Config.Bind(
             "4. Steam P2P Voice",
             "EnableSteamP2PVoice",
@@ -190,8 +230,8 @@ public sealed class Plugin : BaseUnityPlugin
         P2PImmediateSend = Config.Bind(
             "4. Steam P2P Voice",
             "P2PImmediateSend",
-            true,
-            "Uses SendType.NoNagle | SendType.NoDelay for direct P2P voice packets to minimize latency.");
+            false,
+            "Adds SendType.NoDelay on top of NoNagle for P2P voice. Leave FALSE for best stability (NoDelay drops packets during Steam SDR relay handoffs).");
 
         LogP2PEvents = Config.Bind(
             "4. Steam P2P Voice",
@@ -199,16 +239,33 @@ public sealed class Plugin : BaseUnityPlugin
             false,
             "Logs Steam P2P peer connections, handshakes, and fallback status to the BepInEx console.");
 
+        EnableDissonanceWarnings = Config.Bind(
+            "5. Diagnostics",
+            "EnableDissonanceWarnings",
+            false,
+            "Enables Dissonance's internal warnings (late packets, playback desync, oversized buffers, mic stops) in BepInEx LogOutput.log.");
+
+        PeriodicVoiceStatsIntervalSec = Config.Bind(
+            "5. Diagnostics",
+            "PeriodicVoiceStatsIntervalSec",
+            0,
+            new ConfigDescription(
+                "Logs a per-player voice health snapshot (P2P ping/quality, packet loss, jitter, binding state) every N seconds (0 = disabled).",
+                new AcceptableValueRange<int>(0, 60)));
+
         // Live updates
         OpusBitrateKbps.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
         FrameSize.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
         ForwardErrorCorrection.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
+        OpusFecPacketLossFloorPercent.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
         NoiseSuppression.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
+        VadSensitivity.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
         BackgroundNoiseRemovalRNNoise.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
         BackgroundNoiseRemovalStrength.SettingChanged += (_, _) => AudioQualityPatches.ApplyLiveVoiceSettings();
 
         EnableSteamP2PVoice.SettingChanged += (_, _) => SteamP2PVoiceManager.Instance?.OnConfigChanged();
         P2PVirtualPort.SettingChanged += (_, _) => SteamP2PVoiceManager.Instance?.OnPortChanged();
+        EnableDissonanceWarnings.SettingChanged += (_, _) => VoiceDiagnostics.ApplyDissonanceLogLevels();
     }
 
     internal static Dissonance.FrameSize ToDissonanceFrameSize(VoiceFrameSizeOption option) => option switch

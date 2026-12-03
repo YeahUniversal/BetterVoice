@@ -3,20 +3,40 @@ using System.Collections.Generic;
 using System.Reflection;
 using Dissonance.Integrations.Unity_NFGO;
 using Dissonance.Networking;
+using GameNetcodeStuff;
 using HarmonyLib;
 using Steamworks;
 using Steamworks.Data;
+using Unity.Netcode;
 using UnityEngine;
 
 namespace BetterVoice.Networking;
+
+internal struct P2PPeerDiagnostics
+{
+    public bool IsBound;
+    public ulong SteamId;
+    public uint ConnId;
+    public int PingMs;
+    public float QualityLocal;
+    public float QualityRemote;
+    public float OutPacketsPerSec;
+    public float InPacketsPerSec;
+    public int PendingUnreliableBytes;
+    public long SentPackets;
+    public long SendErrors;
+    public long ReceivedPackets;
+}
 
 internal sealed class SteamP2PVoiceManager : MonoBehaviour
 {
     private const byte PacketTypeHello = 0x01;
     private const byte PacketTypeDissonance = 0x02;
     private const float LobbyScanIntervalSeconds = 1.5f;
-    private const float RetryBackoffSeconds = 6.0f;
-    private const int MaxConnectRetriesPerPeer = 2;
+    private const float HelloHeartbeatIntervalSeconds = 10.0f;
+    private const int MaxConsecutiveSendFailuresBeforeDrop = 10;
+
+    private static readonly float[] RetryBackoffScheduleSeconds = { 6f, 15f, 30f, 60f, 60f };
 
     // Facepunch.Steamworks ConnectionInfo.Identity erroneously returns `address` instead of `identity`.
     private static readonly FieldInfo ConnectionInfoIdentityField =
@@ -24,6 +44,28 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
 
     private static readonly FieldInfo ConnectionInfoEndDebugField =
         AccessTools.Field(typeof(ConnectionInfo), "endDebug");
+
+    // Reflection helpers for SteamNetworkingSockets.Internal.GetQuickConnectionStatus
+    private static readonly PropertyInfo SocketsInternalProp =
+        AccessTools.Property(typeof(SteamNetworkingSockets), "Internal");
+
+    private static readonly Type QuickStatusType =
+        typeof(Connection).Assembly.GetType("Steamworks.Data.SteamNetworkingQuickConnectionStatus");
+
+    private static readonly MethodInfo GetQuickStatusMethod =
+        SocketsInternalProp != null && QuickStatusType != null
+            ? AccessTools.Method(
+                SocketsInternalProp.PropertyType,
+                "GetQuickConnectionStatus",
+                new[] { typeof(Connection), QuickStatusType.MakeByRefType() })
+            : null;
+
+    private static readonly FieldInfo QuickPingField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "Ping") : null;
+    private static readonly FieldInfo QuickQualLocalField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "ConnectionQualityLocal") : null;
+    private static readonly FieldInfo QuickQualRemoteField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "ConnectionQualityRemote") : null;
+    private static readonly FieldInfo QuickOutPpsField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "OutPacketsPerSec") : null;
+    private static readonly FieldInfo QuickInPpsField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "InPacketsPerSec") : null;
+    private static readonly FieldInfo QuickPendingUnrelField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "CbPendingUnreliable") : null;
 
     private static SteamId GetRealRemoteSteamId(in ConnectionInfo info)
     {
@@ -62,6 +104,14 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         public bool IsConnecting => Manager != null && Manager.Connecting && !Manager.Connected;
     }
 
+    private sealed class ConnCounters
+    {
+        public long SentPackets;
+        public long SendErrors;
+        public long ReceivedPackets;
+        public int ConsecutiveSendFailures;
+    }
+
     private struct HelloInfo
     {
         public SteamId SteamId;
@@ -74,13 +124,13 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         public override void OnConnecting(Connection connection, ConnectionInfo info)
         {
             SteamId remoteId = GetRealRemoteSteamId(info);
-            if (!IsSteamIdInCurrentLobby(remoteId))
+            if (!IsSteamIdInCurrentSession(remoteId))
             {
                 if (Plugin.LogP2PEvents.Value)
                 {
-                    Plugin.Logger.LogWarning($"Rejected P2P voice connection from {remoteId} (not in current lobby).");
+                    Plugin.Logger.LogWarning($"Rejected P2P voice connection from {remoteId} (not in current lobby/session).");
                 }
-                connection.Close(linger: false, 0, "Not in lobby");
+                connection.Close(linger: false, 0, "Not in session");
                 return;
             }
 
@@ -147,6 +197,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
     private int _activePort = -1;
     private ulong _activeLobbyId;
     private float _nextLobbyScanTime;
+    private float _nextHelloHeartbeatTime;
 
     private NfgoClient _activeClient;
     private bool _hasDissonanceSession;
@@ -156,11 +207,19 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
     private readonly Dictionary<ulong, OutgoingPeerState> _outgoingBySteamId = new();
     private readonly Dictionary<ulong, Connection> _incomingBySteamId = new();
     private readonly Dictionary<uint, HelloInfo> _helloByConnId = new();
+    private readonly Dictionary<uint, ConnCounters> _countersByConnId = new();
     private readonly Dictionary<ushort, Connection> _dissonanceIdToConn = new();
     private readonly List<ClientInfo<NfgoConn?>> _relayFallbackScratch = new();
 
     private byte[] _sendScratch = new byte[2048];
     private byte[] _recvScratch = new byte[2048];
+
+    internal bool HasDissonanceSession => _hasDissonanceSession;
+    internal uint CurrentSessionId => _currentSessionId;
+    internal ushort CurrentLocalId => _currentLocalId;
+    internal int ActivePort => _activePort;
+    internal int BoundPeerCount => _dissonanceIdToConn.Count;
+    internal long TotalRelayFallbackPackets { get; private set; }
 
     internal static void EnsureInitialized()
     {
@@ -224,6 +283,11 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         }
     }
 
+    internal void BroadcastHelloNow()
+    {
+        BroadcastHelloToAllConnected();
+    }
+
     internal void OnClientConnected(NfgoClient client)
     {
         _activeClient = client;
@@ -245,6 +309,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         _currentSessionId = sessionId;
         _currentLocalId = localId;
         _hasDissonanceSession = true;
+        _nextHelloHeartbeatTime = Time.unscaledTime + HelloHeartbeatIntervalSeconds;
 
         RebuildDissonanceBindingsFromHellos();
         BroadcastHelloToAllConnected();
@@ -270,27 +335,168 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         ShutdownP2P();
     }
 
+    internal bool TryGetPeerDiagnosticsBySteamId(ulong steamId, out P2PPeerDiagnostics diag)
+    {
+        diag = default;
+        Connection conn = default;
+        bool found = false;
+
+        if (_incomingBySteamId.TryGetValue(steamId, out var inConn) && inConn.Id != 0)
+        {
+            conn = inConn;
+            found = true;
+        }
+        else if (_outgoingBySteamId.TryGetValue(steamId, out var outState) && outState.IsConnected)
+        {
+            conn = outState.Manager.Connection;
+            found = true;
+        }
+
+        if (!found)
+        {
+            return false;
+        }
+
+        return PopulateDiagnostics(conn, steamId, out diag);
+    }
+
+    internal bool TryGetPeerDiagnosticsByDissonanceId(ushort dissonanceId, out P2PPeerDiagnostics diag)
+    {
+        diag = default;
+        if (!_dissonanceIdToConn.TryGetValue(dissonanceId, out var conn) || conn.Id == 0)
+        {
+            return false;
+        }
+
+        ulong steamId = _helloByConnId.TryGetValue(conn.Id, out var hello) ? hello.SteamId.Value : 0;
+        return PopulateDiagnostics(conn, steamId, out diag);
+    }
+
+    internal List<P2PPeerDiagnostics> GetAllConnectedPeerDiagnostics()
+    {
+        var list = new List<P2PPeerDiagnostics>();
+        var seenConnIds = new HashSet<uint>();
+
+        foreach (var kvp in _incomingBySteamId)
+        {
+            if (kvp.Value.Id != 0 && seenConnIds.Add(kvp.Value.Id) &&
+                PopulateDiagnostics(kvp.Value, kvp.Key, out var diag))
+            {
+                list.Add(diag);
+            }
+        }
+
+        foreach (var kvp in _outgoingBySteamId)
+        {
+            if (kvp.Value.IsConnected &&
+                seenConnIds.Add(kvp.Value.Manager.Connection.Id) &&
+                PopulateDiagnostics(kvp.Value.Manager.Connection, kvp.Key, out var diag))
+            {
+                list.Add(diag);
+            }
+        }
+
+        return list;
+    }
+
+    private bool PopulateDiagnostics(Connection conn, ulong steamId, out P2PPeerDiagnostics diag)
+    {
+        diag = new P2PPeerDiagnostics
+        {
+            SteamId = steamId,
+            ConnId = conn.Id,
+            PingMs = -1,
+            QualityLocal = -1f,
+            QualityRemote = -1f
+        };
+
+        if (_helloByConnId.TryGetValue(conn.Id, out var hello) &&
+            _hasDissonanceSession &&
+            hello.SessionId == _currentSessionId &&
+            _dissonanceIdToConn.TryGetValue(hello.DissonanceId, out var mapped) &&
+            mapped.Id == conn.Id)
+        {
+            diag.IsBound = true;
+        }
+
+        if (_countersByConnId.TryGetValue(conn.Id, out var counters))
+        {
+            diag.SentPackets = counters.SentPackets;
+            diag.SendErrors = counters.SendErrors;
+            diag.ReceivedPackets = counters.ReceivedPackets;
+        }
+
+        TryReadQuickStatus(conn, ref diag);
+        return true;
+    }
+
+    private static void TryReadQuickStatus(Connection conn, ref P2PPeerDiagnostics diag)
+    {
+        if (!SteamClient.IsValid || conn.Id == 0 || SocketsInternalProp == null || GetQuickStatusMethod == null || QuickStatusType == null)
+        {
+            return;
+        }
+
+        try
+        {
+            object internalSockets = SocketsInternalProp.GetValue(null);
+            if (internalSockets == null)
+            {
+                return;
+            }
+
+            object stats = Activator.CreateInstance(QuickStatusType);
+            object[] args = { conn, stats };
+            if (GetQuickStatusMethod.Invoke(internalSockets, args) is bool ok && ok && args[1] != null)
+            {
+                object updated = args[1];
+                if (QuickPingField?.GetValue(updated) is int ping) diag.PingMs = ping;
+                if (QuickQualLocalField?.GetValue(updated) is float ql) diag.QualityLocal = ql;
+                if (QuickQualRemoteField?.GetValue(updated) is float qr) diag.QualityRemote = qr;
+                if (QuickOutPpsField?.GetValue(updated) is float outPps) diag.OutPacketsPerSec = outPps;
+                if (QuickInPpsField?.GetValue(updated) is float inPps) diag.InPacketsPerSec = inPps;
+                if (QuickPendingUnrelField?.GetValue(updated) is int pend) diag.PendingUnreliableBytes = pend;
+            }
+        }
+        catch
+        {
+            // Ignore reflection/Steamworks status failures
+        }
+    }
+
     private void Update()
     {
-        if (!Plugin.EnableSteamP2PVoice.Value || !IsSteamLobbyActive(out var lobby))
+        Diagnostics.VoiceDiagnostics.Tick();
+
+        if (!Plugin.EnableSteamP2PVoice.Value || !IsMultiplayerSessionActive(out ulong currentLobbyId))
         {
-            if (_listenSocket != null || _outgoingBySteamId.Count > 0)
+            if (_listenSocket != null || _outgoingBySteamId.Count > 0 || _incomingBySteamId.Count > 0)
             {
                 ShutdownP2P();
             }
             return;
         }
 
-        if (_activeLobbyId != lobby.Id.Value || _activePort != Plugin.P2PVirtualPort.Value)
+        // Only restart P2P if we joined a *different* Steam lobby or changed virtual port.
+        // Do NOT tear down when Lethal Company calls LeaveLobbyAtGameStart() (currentLobbyId -> 0) on moon landing!
+        bool joinedDifferentLobby = currentLobbyId != 0 && _activeLobbyId != 0 && _activeLobbyId != currentLobbyId;
+        if (joinedDifferentLobby || (_activePort != -1 && _activePort != Plugin.P2PVirtualPort.Value))
         {
             ShutdownP2P();
-            _activeLobbyId = lobby.Id.Value;
+            _activeLobbyId = currentLobbyId;
             StartListenSocket();
             _nextLobbyScanTime = 0f;
         }
-        else if (_listenSocket == null)
+        else
         {
-            StartListenSocket();
+            if (currentLobbyId != 0)
+            {
+                _activeLobbyId = currentLobbyId;
+            }
+            if (_listenSocket == null)
+            {
+                StartListenSocket();
+            }
         }
 
         PollMessages();
@@ -298,7 +504,13 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         if (Time.unscaledTime >= _nextLobbyScanTime)
         {
             _nextLobbyScanTime = Time.unscaledTime + LobbyScanIntervalSeconds;
-            SyncLobbyPeers(lobby);
+            SyncSessionPeers();
+        }
+
+        if (_hasDissonanceSession && Time.unscaledTime >= _nextHelloHeartbeatTime)
+        {
+            _nextHelloHeartbeatTime = Time.unscaledTime + HelloHeartbeatIntervalSeconds;
+            BroadcastHelloToAllConnected();
         }
     }
 
@@ -368,7 +580,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         }
     }
 
-    private void SyncLobbyPeers(Lobby lobby)
+    private void SyncSessionPeers()
     {
         if (!SteamClient.IsValid)
         {
@@ -377,24 +589,18 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
 
         ulong localSteamId = SteamClient.SteamId.Value;
         var currentMembers = new HashSet<ulong>();
+        CollectActivePeerSteamIds(currentMembers, localSteamId);
 
-        foreach (Friend member in lobby.Members)
+        foreach (ulong memberId in currentMembers)
         {
-            ulong memberId = member.Id.Value;
-            if (memberId == 0 || memberId == localSteamId)
-            {
-                continue;
-            }
-
-            currentMembers.Add(memberId);
-			
+            // Deterministic initiator: lower SteamId connects to higher SteamId to avoid duplicate sockets.
             if (localSteamId < memberId)
             {
-                EnsureOutgoingConnection(member.Id);
+                EnsureOutgoingConnection(memberId);
             }
         }
 
-        // Clean up peers who left the Steam lobby
+        // Clean up peers who left both the Steam lobby and the active game session
         var toRemoveOutgoing = new List<ulong>();
         foreach (var kvp in _outgoingBySteamId)
         {
@@ -447,22 +653,25 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             return;
         }
 
-        if (state.Attempts >= MaxConnectRetriesPerPeer || Time.unscaledTime < state.NextAttemptTime)
+        if (state.Attempts >= RetryBackoffScheduleSeconds.Length || Time.unscaledTime < state.NextAttemptTime)
         {
             return;
         }
 
         try
         {
+            int attemptIndex = state.Attempts;
             state.Attempts++;
-            state.NextAttemptTime = Time.unscaledTime + RetryBackoffSeconds;
+            float backoff = RetryBackoffScheduleSeconds[Math.Min(attemptIndex, RetryBackoffScheduleSeconds.Length - 1)];
+            state.NextAttemptTime = Time.unscaledTime + backoff;
+
             var mgr = SteamNetworkingSockets.ConnectRelay<VoiceConnectionManager>(peerId, _activePort);
             mgr.TargetSteamId = peerId;
             state.Manager = mgr;
 
             if (Plugin.LogP2PEvents.Value)
             {
-                Plugin.Logger.LogInfo($"Connecting Steam SDR P2P voice to {peerId} (attempt {state.Attempts}/{MaxConnectRetriesPerPeer}).");
+                Plugin.Logger.LogInfo($"Connecting Steam SDR P2P voice to {peerId} (attempt {state.Attempts}/{RetryBackoffScheduleSeconds.Length}).");
             }
         }
         catch (Exception ex)
@@ -487,6 +696,8 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             _incomingBySteamId[peerId.Value] = conn;
         }
 
+        _countersByConnId[conn.Id] = new ConnCounters();
+
         if (_hasDissonanceSession)
         {
             SendHello(conn);
@@ -504,6 +715,8 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         {
             state.Attempts = 0;
         }
+
+        _countersByConnId[conn.Id] = new ConnCounters();
 
         if (_hasDissonanceSession)
         {
@@ -549,6 +762,8 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
 
     private void RemoveConnectionMappings(uint connId)
     {
+        _countersByConnId.Remove(connId);
+
         if (_helloByConnId.TryGetValue(connId, out var hello))
         {
             if (_dissonanceIdToConn.TryGetValue(hello.DissonanceId, out var mapped) && mapped.Id == connId)
@@ -631,6 +846,18 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             uint session = (uint)(ptr[1] | (ptr[2] << 8) | (ptr[3] << 16) | (ptr[4] << 24));
             ushort remoteDissonanceId = (ushort)(ptr[5] | (ptr[6] << 8));
 
+            // Remove old DissonanceId mapping if this connection previously belonged to a different ID.
+            if (_helloByConnId.TryGetValue(conn.Id, out var prevHello) &&
+                prevHello.DissonanceId != remoteDissonanceId &&
+                _dissonanceIdToConn.TryGetValue(prevHello.DissonanceId, out var prevConn) &&
+                prevConn.Id == conn.Id)
+            {
+                _dissonanceIdToConn.Remove(prevHello.DissonanceId);
+            }
+
+            bool isNewBinding = !_dissonanceIdToConn.TryGetValue(remoteDissonanceId, out var existingConn) ||
+                                existingConn.Id != conn.Id;
+
             _helloByConnId[conn.Id] = new HelloInfo
             {
                 SteamId = senderId,
@@ -641,7 +868,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             if (_hasDissonanceSession && session == _currentSessionId)
             {
                 _dissonanceIdToConn[remoteDissonanceId] = conn;
-                if (Plugin.LogP2PEvents.Value)
+                if (isNewBinding && Plugin.LogP2PEvents.Value)
                 {
                     Plugin.Logger.LogInfo($"Bound P2P voice peer: SteamId={senderId} <-> DissonanceId={remoteDissonanceId}");
                 }
@@ -654,6 +881,11 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             if (_activeClient == null || !_hasDissonanceSession)
             {
                 return;
+            }
+
+            if (_countersByConnId.TryGetValue(conn.Id, out var counters))
+            {
+                counters.ReceivedPackets++;
             }
 
             int payloadSize = size - 1;
@@ -689,6 +921,10 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             if (TryFindActiveConnection(kvp.Key, out var conn))
             {
                 _dissonanceIdToConn[kvp.Value.DissonanceId] = conn;
+                if (Plugin.LogP2PEvents.Value)
+                {
+                    Plugin.Logger.LogInfo($"Bound P2P voice peer (from cached Hello): SteamId={kvp.Value.SteamId} <-> DissonanceId={kvp.Value.DissonanceId}");
+                }
             }
         }
     }
@@ -717,9 +953,11 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         return false;
     }
 
-    // Routes Dissonance P2P voice packets directly to peers with verified Steam SDR tunnels.
-    // Returns true if all destinations were handled via P2P (caller should skip Netcode host relay).
-    // Returns false if some or all destinations remain in <paramref name="destinations"/> for host relay fallback.
+    /// <summary>
+    /// Routes Dissonance P2P voice packets directly to peers with verified Steam SDR tunnels.
+    /// Returns true if all destinations were handled via P2P (caller should skip Netcode host relay).
+    /// Returns false if some or all destinations remain in <paramref name="destinations"/> for host relay fallback.
+    /// </summary>
     internal bool TrySendP2P(NfgoClient client, List<ClientInfo<NfgoConn?>> destinations, ArraySegment<byte> packet, bool reliable)
     {
         if (!Plugin.EnableSteamP2PVoice.Value ||
@@ -732,6 +970,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             packet.Count <= 0 ||
             _dissonanceIdToConn.Count == 0)
         {
+            TotalRelayFallbackPackets++;
             return false;
         }
 
@@ -744,6 +983,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         _sendScratch[0] = PacketTypeDissonance;
         Buffer.BlockCopy(packet.Array, packet.Offset, _sendScratch, 1, packet.Count);
 
+        // Prefer Unreliable | NoNagle by default (avoids NoDelay packet drops during Steam SDR handoffs).
         SendType sendType = reliable
             ? SendType.Reliable
             : (Plugin.P2PImmediateSend.Value
@@ -751,33 +991,77 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
                 : (SendType.Unreliable | SendType.NoNagle));
 
         _relayFallbackScratch.Clear();
-        int sentP2PCount = 0;
+        int handledP2PCount = 0;
 
         for (int i = 0; i < destinations.Count; i++)
         {
             var dest = destinations[i];
             if (_dissonanceIdToConn.TryGetValue(dest.PlayerId, out var conn) && conn.Id != 0)
             {
+                if (!_countersByConnId.TryGetValue(conn.Id, out var counters))
+                {
+                    counters = new ConnCounters();
+                    _countersByConnId[conn.Id] = counters;
+                }
+
                 try
                 {
                     Result res = conn.SendMessage(_sendScratch, 0, totalLen, sendType);
                     if (res == Result.OK)
                     {
-                        sentP2PCount++;
+                        counters.SentPackets++;
+                        counters.ConsecutiveSendFailures = 0;
+                        handledP2PCount++;
                         continue;
                     }
+
+                    counters.SendErrors++;
+                    counters.ConsecutiveSendFailures++;
+
+                    bool fatal = res == Result.NoConnection ||
+                                 res == Result.InvalidParam ||
+                                 counters.ConsecutiveSendFailures >= MaxConsecutiveSendFailuresBeforeDrop;
+
+                    if (fatal)
+                    {
+                        if (Plugin.LogP2PEvents.Value)
+                        {
+                            Plugin.Logger.LogWarning($"P2P send failed ({res}, consecutive={counters.ConsecutiveSendFailures}) for DissonanceId={dest.PlayerId}; dropping P2P binding and falling back to host relay.");
+                        }
+                        _dissonanceIdToConn.Remove(dest.PlayerId);
+                        _relayFallbackScratch.Add(dest);
+                    }
+                    else
+                    {
+                        // Do NOT flip-flop a single transient unreliable packet onto Host Relay (causes out-of-order jitter/holes);
+                        // let Opus In-Band FEC recover a single skipped frame instead.
+                        handledP2PCount++;
+                    }
+                    continue;
                 }
                 catch
                 {
-                    // Fall back to Netcode host relay for this peer if send failed.
+                    counters.SendErrors++;
+                    counters.ConsecutiveSendFailures++;
+                    if (counters.ConsecutiveSendFailures >= MaxConsecutiveSendFailuresBeforeDrop)
+                    {
+                        _dissonanceIdToConn.Remove(dest.PlayerId);
+                        _relayFallbackScratch.Add(dest);
+                    }
+                    else
+                    {
+                        handledP2PCount++;
+                    }
+                    continue;
                 }
             }
 
             _relayFallbackScratch.Add(dest);
         }
 
-        if (sentP2PCount == 0)
+        if (handledP2PCount == 0)
         {
+            TotalRelayFallbackPackets++;
             return false;
         }
 
@@ -786,6 +1070,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
             return true;
         }
 
+        TotalRelayFallbackPackets++;
         destinations.Clear();
         destinations.AddRange(_relayFallbackScratch);
         _relayFallbackScratch.Clear();
@@ -810,6 +1095,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
     {
         _dissonanceIdToConn.Clear();
         _helloByConnId.Clear();
+        _countersByConnId.Clear();
 
         foreach (var kvp in _outgoingBySteamId)
         {
@@ -864,36 +1150,83 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         }
     }
 
-    private static bool IsSteamLobbyActive(out Lobby lobby)
+    private static bool IsMultiplayerSessionActive(out ulong currentLobbyId)
     {
-        if (SteamClient.IsValid &&
-            GameNetworkManager.Instance != null &&
-            !GameNetworkManager.Instance.disableSteam &&
-            GameNetworkManager.Instance.currentLobby.HasValue)
-        {
-            lobby = GameNetworkManager.Instance.currentLobby.Value;
-            return true;
-        }
+        currentLobbyId = 0;
 
-        lobby = default;
-        return false;
-    }
-
-    private static bool IsSteamIdInCurrentLobby(SteamId remoteId)
-    {
-        if (remoteId.Value == 0 || !IsSteamLobbyActive(out var lobby))
+        if (!SteamClient.IsValid ||
+            GameNetworkManager.Instance == null ||
+            GameNetworkManager.Instance.disableSteam)
         {
             return false;
         }
 
-        foreach (Friend member in lobby.Members)
+        bool hasLobby = GameNetworkManager.Instance.currentLobby.HasValue;
+        if (hasLobby)
         {
-            if (member.Id.Value == remoteId.Value)
+            currentLobbyId = GameNetworkManager.Instance.currentLobby.Value.Id.Value;
+        }
+
+        var netMgr = NetworkManager.Singleton;
+        bool netcodeActive = netMgr != null &&
+                             netMgr.IsListening &&
+                             !netMgr.ShutdownInProgress &&
+                             (netMgr.IsServer || netMgr.IsConnectedClient);
+
+        return hasLobby || netcodeActive;
+    }
+
+    private static void CollectActivePeerSteamIds(HashSet<ulong> target, ulong localSteamId)
+    {
+        if (GameNetworkManager.Instance != null && GameNetworkManager.Instance.currentLobby.HasValue)
+        {
+            try
             {
-                return true;
+                foreach (Friend member in GameNetworkManager.Instance.currentLobby.Value.Members)
+                {
+                    ulong id = member.Id.Value;
+                    if (id != 0 && id != localSteamId)
+                    {
+                        target.Add(id);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore transient Steam lobby query errors
             }
         }
 
-        return false;
+        var sor = StartOfRound.Instance;
+        if (sor != null && sor.allPlayerScripts != null)
+        {
+            for (int i = 0; i < sor.allPlayerScripts.Length; i++)
+            {
+                PlayerControllerB player = sor.allPlayerScripts[i];
+                if (player == null || (!player.isPlayerControlled && !player.isPlayerDead))
+                {
+                    continue;
+                }
+
+                ulong id = player.playerSteamId;
+                if (id != 0 && id != localSteamId)
+                {
+                    target.Add(id);
+                }
+            }
+        }
+    }
+
+    private static bool IsSteamIdInCurrentSession(SteamId remoteId)
+    {
+        if (remoteId.Value == 0 || !IsMultiplayerSessionActive(out _))
+        {
+            return false;
+        }
+
+        ulong localId = SteamClient.IsValid ? SteamClient.SteamId.Value : 0;
+        var peers = new HashSet<ulong>();
+        CollectActivePeerSteamIds(peers, localId);
+        return peers.Contains(remoteId.Value);
     }
 }

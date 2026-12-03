@@ -20,6 +20,14 @@ internal static class AudioQualityPatches
         ? AccessTools.Property(OpusNativeEncoderField.FieldType, "Bitrate")
         : null;
 
+    private static readonly PropertyInfo NativePacketLossProperty = OpusNativeEncoderField != null
+        ? AccessTools.Property(OpusNativeEncoderField.FieldType, "PacketLoss")
+        : null;
+
+    private static readonly PropertyInfo NativeFecProperty = OpusNativeEncoderField != null
+        ? AccessTools.Property(OpusNativeEncoderField.FieldType, "EnableForwardErrorCorrection")
+        : null;
+
     private static readonly List<WeakReference<object>> ActiveEncoders = new();
 
     internal static void ApplyPatches(Harmony harmony)
@@ -41,10 +49,18 @@ internal static class AudioQualityPatches
                     ctor,
                     postfix: new HarmonyMethod(typeof(AudioQualityPatches), nameof(OpusEncoderCtorPostfix)));
             }
+
+            var setPacketLoss = AccessTools.PropertySetter(OpusEncoderType, "PacketLoss");
+            if (setPacketLoss != null)
+            {
+                harmony.Patch(
+                    setPacketLoss,
+                    prefix: new HarmonyMethod(typeof(AudioQualityPatches), nameof(SetPacketLossPrefix)));
+            }
         }
         else
         {
-            Plugin.Logger.LogWarning("Could not find Dissonance OpusEncoder type; bitrate patch skipped.");
+            Plugin.Logger.LogWarning("Could not find Dissonance OpusEncoder type; bitrate/FEC patch skipped.");
         }
 
         if (CodecSettingsLoaderType != null)
@@ -63,6 +79,18 @@ internal static class AudioQualityPatches
         }
     }
 
+    internal static float GetEffectivePacketLoss(float measuredLoss)
+    {
+        float clamped = Math.Max(0f, Math.Min(1f, measuredLoss));
+        if (!Plugin.ForwardErrorCorrection.Value)
+        {
+            return clamped;
+        }
+
+        float floor = Math.Max(0f, Math.Min(0.5f, Plugin.OpusFecPacketLossFloorPercent.Value / 100f));
+        return Math.Max(clamped, floor);
+    }
+
     internal static void ApplyLiveVoiceSettings()
     {
         try
@@ -72,6 +100,7 @@ internal static class AudioQualityPatches
             settings.FrameSize = Plugin.ToDissonanceFrameSize(Plugin.FrameSize.Value);
             settings.ForwardErrorCorrection = Plugin.ForwardErrorCorrection.Value;
             settings.DenoiseAmount = Plugin.NoiseSuppression.Value;
+            settings.VadSensitivity = Plugin.VadSensitivity.Value;
             settings.BackgroundSoundRemovalEnabled = Plugin.BackgroundNoiseRemovalRNNoise.Value;
             settings.BackgroundSoundRemovalAmount = Plugin.BackgroundNoiseRemovalStrength.Value;
         }
@@ -83,14 +112,36 @@ internal static class AudioQualityPatches
         UpdateActiveOpusEncoders();
     }
 
+    internal static int GetActiveEncoderCount()
+    {
+        int count = 0;
+        lock (ActiveEncoders)
+        {
+            for (int i = ActiveEncoders.Count - 1; i >= 0; i--)
+            {
+                if (ActiveEncoders[i].TryGetTarget(out var target) && target != null)
+                {
+                    count++;
+                }
+                else
+                {
+                    ActiveEncoders.RemoveAt(i);
+                }
+            }
+        }
+        return count;
+    }
+
     private static void UpdateActiveOpusEncoders()
     {
-        if (OpusNativeEncoderField == null || NativeBitrateProperty == null)
+        if (OpusNativeEncoderField == null)
         {
             return;
         }
 
         int targetBitrate = Plugin.OpusBitrateKbps.Value * 1000;
+        bool fecEnabled = Plugin.ForwardErrorCorrection.Value;
+        float fecLossFloor = GetEffectivePacketLoss(0f);
 
         lock (ActiveEncoders)
         {
@@ -107,7 +158,9 @@ internal static class AudioQualityPatches
                     var nativeEncoder = OpusNativeEncoderField.GetValue(encoderInstance);
                     if (nativeEncoder != null)
                     {
-                        NativeBitrateProperty.SetValue(nativeEncoder, targetBitrate);
+                        NativeBitrateProperty?.SetValue(nativeEncoder, targetBitrate);
+                        NativeFecProperty?.SetValue(nativeEncoder, fecEnabled);
+                        NativePacketLossProperty?.SetValue(nativeEncoder, fecLossFloor);
                     }
                 }
                 catch
@@ -127,6 +180,11 @@ internal static class AudioQualityPatches
     private static void GetTargetBitratePostfix(ref int __result)
     {
         __result = Plugin.OpusBitrateKbps.Value * 1000;
+    }
+
+    private static void SetPacketLossPrefix(ref float value)
+    {
+        value = GetEffectivePacketLoss(value);
     }
 
     private static void OpusEncoderCtorPostfix(object __instance)

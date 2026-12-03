@@ -62,14 +62,6 @@ internal static class DissonanceP2PPatches
                 prefix: new HarmonyMethod(typeof(DissonanceP2PPatches), nameof(SendReliableP2PPrefix)));
         }
 
-        var leaveLobbyMethod = AccessTools.Method(typeof(GameNetworkManager), nameof(GameNetworkManager.LeaveCurrentSteamLobby));
-        if (leaveLobbyMethod != null)
-        {
-            harmony.Patch(
-                leaveLobbyMethod,
-                prefix: new HarmonyMethod(typeof(DissonanceP2PPatches), nameof(LeaveLobbyPrefix)));
-        }
-
         var startDisconnectMethod = AccessTools.Method(typeof(GameNetworkManager), "StartDisconnect");
         if (startDisconnectMethod != null)
         {
@@ -129,11 +121,6 @@ internal static class DissonanceP2PPatches
             return !SteamP2PVoiceManager.Instance.TrySendP2P(nfgoClient, destinations, packet, reliable: true);
         }
         return true;
-    }
-
-    private static void LeaveLobbyPrefix()
-    {
-        SteamP2PVoiceManager.Instance?.OnLobbyLeftOrDisconnected();
     }
 
     private static void StartDisconnectPostfix()
