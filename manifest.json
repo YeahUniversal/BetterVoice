@@ -4,6 +4,6 @@
   "website_url": "https://github.com/YeahUniversal/BetterVoice",
   "description": "Improves Lethal Company voice chat quality, fixes delayed/missing player voice binding and hitch mic resets, and adds direct Steam SDR P2P voice between modded peers.",
   "dependencies": [
-    "BepInEx-BepInExPack-5.4.2100"
+    "BepInEx-BepInExPack-5.4.2305"
   ]
 }
