@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.1.2
+- Some code cleanup.
+
 ## 1.1.1
 - **Critical P2P moon-landing fix**: Lethal Company calls `GameNetworkManager.LeaveLobbyAtGameStart()` -> `LeaveCurrentSteamLobby()` when the ship lands on a moon (`currentLobby` becomes `null` while the Netcode session stays active). Previously, BetterVoice treated leaving the Steam lobby as disconnecting and shut down P2P voice tunnels (`BetterVoice closing`) for the rest of the round on clients without `LobbyControl`.
 - P2P lifecycle and peer discovery now track both the Steam lobby **and** active `NetworkManager` / `StartOfRound.allPlayerScripts` (`playerSteamId`), keeping direct Steam SDR P2P voice alive seamlessly across moon landings and takeoffs.
