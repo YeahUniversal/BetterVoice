@@ -5,35 +5,24 @@ using BetterVoice.Patches;
 using Dissonance;
 using Dissonance.Audio.Playback;
 using GameNetcodeStuff;
-using HarmonyLib;
 using UnityEngine;
 
 namespace BetterVoice.Diagnostics;
 
 internal static class VoiceDiagnostics
 {
-    private static readonly AccessTools.FieldRef<SoundManager, string[]> PitchFilterNamesRef =
-        AccessTools.FieldRefAccess<SoundManager, string[]>("pitchFilterNames");
-
     private static float _nextPeriodicDumpTime;
 
     internal static void ApplyDissonanceLogLevels()
     {
-        try
-        {
-            Dissonance.LogLevel level = Plugin.EnableDissonanceWarnings.Value
-                ? Dissonance.LogLevel.Warn
-                : Dissonance.LogLevel.Error;
+        Dissonance.LogLevel level = Plugin.EnableDissonanceWarnings.Value
+            ? Dissonance.LogLevel.Warn
+            : Dissonance.LogLevel.Error;
 
-            Logs.SetLogLevel(LogCategory.Core, level);
-            Logs.SetLogLevel(LogCategory.Recording, level);
-            Logs.SetLogLevel(LogCategory.Playback, level);
-            Logs.SetLogLevel(LogCategory.Network, level);
-        }
-        catch (Exception ex)
-        {
-            Plugin.Logger.LogWarning($"Failed to configure Dissonance log levels: {ex.Message}");
-        }
+        Logs.SetLogLevel(LogCategory.Core, level);
+        Logs.SetLogLevel(LogCategory.Recording, level);
+        Logs.SetLogLevel(LogCategory.Playback, level);
+        Logs.SetLogLevel(LogCategory.Network, level);
     }
 
     internal static void Tick()
@@ -138,7 +127,7 @@ internal static class VoiceDiagnostics
                         slot < sm.playerVoicePitchTargets.Length)
                     {
                         string mixerPitchStr = "n/a";
-                        var names = PitchFilterNamesRef(sm);
+                        var names = sm.pitchFilterNames;
                         if (sm.diageticMixer != null && names != null && slot < names.Length &&
                             sm.diageticMixer.GetFloat(names[slot], out float mp))
                         {

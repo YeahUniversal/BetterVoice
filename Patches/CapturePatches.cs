@@ -1,29 +1,13 @@
-using System;
+using Dissonance;
 using HarmonyLib;
 
 namespace BetterVoice.Patches;
 
+[HarmonyPatch(typeof(FrameSkipDetector))]
 internal static class CapturePatches
 {
-    private static readonly Type FrameSkipDetectorType = AccessTools.TypeByName("Dissonance.FrameSkipDetector");
-
-    internal static void ApplyPatches(Harmony harmony)
-    {
-        if (FrameSkipDetectorType == null)
-        {
-            Plugin.Logger.LogWarning("Could not find Dissonance.FrameSkipDetector; hitch mic-reset patch skipped.");
-            return;
-        }
-
-        var isFrameSkip = AccessTools.Method(FrameSkipDetectorType, "IsFrameSkip", new[] { typeof(float) });
-        if (isFrameSkip != null)
-        {
-            harmony.Patch(
-                isFrameSkip,
-                prefix: new HarmonyMethod(typeof(CapturePatches), nameof(IsFrameSkipPrefix)));
-        }
-    }
-
+    [HarmonyPatch(nameof(FrameSkipDetector.IsFrameSkip), typeof(float))]
+    [HarmonyPrefix]
     private static bool IsFrameSkipPrefix(float deltaTime, ref bool __result)
     {
         if (Plugin.PreventHitchMicReset.Value && deltaTime < 2.0f)

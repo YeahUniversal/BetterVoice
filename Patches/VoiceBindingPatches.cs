@@ -1,4 +1,5 @@
 using Dissonance;
+using Dissonance.Audio.Playback;
 using Dissonance.Integrations.Unity_NFGO;
 using GameNetcodeStuff;
 using HarmonyLib;
@@ -6,72 +7,13 @@ using UnityEngine;
 
 namespace BetterVoice.Patches;
 
+[HarmonyPatch]
 internal static class VoiceBindingPatches
 {
-    private static readonly AccessTools.FieldRef<StartOfRound, float> UpdateVoiceIntervalRef =
-        AccessTools.FieldRefAccess<StartOfRound, float>("updatePlayerVoiceInterval");
-
     private static float _nextUnboundRefreshTime;
 
-    internal static void ApplyPatches(Harmony harmony)
-    {
-        var refreshMethod = AccessTools.Method(typeof(StartOfRound), nameof(StartOfRound.RefreshPlayerVoicePlaybackObjects));
-        if (refreshMethod != null)
-        {
-            harmony.Patch(
-                refreshMethod,
-                prefix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(RefreshPlayerVoicePlaybackObjectsPrefix)));
-        }
-
-        var onPlayerDcMethod = AccessTools.Method(typeof(StartOfRound), nameof(StartOfRound.OnPlayerDC));
-        if (onPlayerDcMethod != null)
-        {
-            harmony.Patch(
-                onPlayerDcMethod,
-                postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(OnPlayerDCPostfix)));
-        }
-
-        var lateUpdateMethod = AccessTools.Method(typeof(StartOfRound), nameof(StartOfRound.LateUpdate));
-        if (lateUpdateMethod != null)
-        {
-            harmony.Patch(
-                lateUpdateMethod,
-                postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(StartOfRoundLateUpdatePostfix)));
-        }
-
-        var updateDelayMethod = AccessTools.Method(typeof(StartOfRound), "UpdatePlayerVoiceEffectsOnDelay");
-        if (updateDelayMethod != null)
-        {
-            harmony.Patch(
-                updateDelayMethod,
-                prefix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(UpdateEffectsOnDelayPrefix)));
-        }
-
-        var startTracking1 = AccessTools.Method(typeof(NfgoPlayer), "StartTracking");
-        if (startTracking1 != null)
-        {
-            harmony.Patch(
-                startTracking1,
-                postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(NfgoPlayerStartTrackingPostfix)));
-        }
-
-        var startTracking2 = AccessTools.Method(typeof(NfgoPlayerModified), "StartTracking");
-        if (startTracking2 != null)
-        {
-            harmony.Patch(
-                startTracking2,
-                postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(NfgoPlayerStartTrackingPostfix)));
-        }
-
-        var netPlayerJoined = AccessTools.Method(typeof(DissonanceComms), "Net_PlayerJoined");
-        if (netPlayerJoined != null)
-        {
-            harmony.Patch(
-                netPlayerJoined,
-                postfix: new HarmonyMethod(typeof(VoiceBindingPatches), nameof(DissonancePlayerJoinedPostfix)));
-        }
-    }
-
+    [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.RefreshPlayerVoicePlaybackObjects))]
+    [HarmonyPrefix]
     private static bool RefreshPlayerVoicePlaybackObjectsPrefix(StartOfRound __instance)
     {
         if (!Plugin.FixVoiceBindingAndRejoin.Value)
@@ -79,13 +21,14 @@ internal static class VoiceBindingPatches
             return true;
         }
 
-        if (GameNetworkManager.Instance == null || GameNetworkManager.Instance.localPlayerController == null)
+        if (GameNetworkManager.Instance.localPlayerController == null)
         {
             return false;
         }
 
         var voiceObjects = Object.FindObjectsOfType<PlayerVoiceIngameSettings>(includeInactive: true);
         var players = __instance.allPlayerScripts;
+        var mixers = SoundManager.Instance.playerVoiceMixers;
 
         for (int i = 0; i < players.Length; i++)
         {
@@ -130,11 +73,10 @@ internal static class VoiceBindingPatches
                 player.currentVoiceChatIngameSettings = settings;
 
                 if (settings.voiceAudio != null &&
-                    SoundManager.Instance != null &&
-                    SoundManager.Instance.playerVoiceMixers != null &&
-                    player.playerClientId < (ulong)SoundManager.Instance.playerVoiceMixers.Length)
+                    mixers != null &&
+                    player.playerClientId < (ulong)mixers.Length)
                 {
-                    settings.voiceAudio.outputAudioMixerGroup = SoundManager.Instance.playerVoiceMixers[player.playerClientId];
+                    settings.voiceAudio.outputAudioMixerGroup = mixers[player.playerClientId];
                 }
 
                 break;
@@ -144,6 +86,8 @@ internal static class VoiceBindingPatches
         return false;
     }
 
+    [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.OnPlayerDC))]
+    [HarmonyPostfix]
     private static void OnPlayerDCPostfix(StartOfRound __instance, int playerObjectNumber)
     {
         if (!Plugin.FixVoiceBindingAndRejoin.Value || __instance.allPlayerScripts == null)
@@ -166,18 +110,18 @@ internal static class VoiceBindingPatches
         }
     }
 
+    [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.LateUpdate))]
+    [HarmonyPostfix]
     private static void StartOfRoundLateUpdatePostfix(StartOfRound __instance)
     {
         if (!Plugin.FixVoiceBindingAndRejoin.Value ||
-            GameNetworkManager.Instance == null ||
             GameNetworkManager.Instance.localPlayerController == null ||
             __instance.allPlayerScripts == null)
         {
             return;
         }
 
-        float currentInterval = UpdateVoiceIntervalRef(__instance);
-        if (currentInterval > 5f || Time.unscaledTime < _nextUnboundRefreshTime)
+        if (__instance.updatePlayerVoiceInterval > 5f || Time.unscaledTime < _nextUnboundRefreshTime)
         {
             return;
         }
@@ -196,17 +140,18 @@ internal static class VoiceBindingPatches
                 player.currentVoiceChatIngameSettings == null ||
                 player.currentVoiceChatIngameSettings._playerState == null)
             {
-                // UpdatePlayerVoiceEffects() resets updatePlayerVoiceInterval to 2f, so throttle with unscaledTime.
                 _nextUnboundRefreshTime = Time.unscaledTime + 0.5f;
-                UpdateVoiceIntervalRef(__instance) = 5.01f;
+                __instance.updatePlayerVoiceInterval = 5.01f;
                 break;
             }
         }
     }
 
+    [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.UpdatePlayerVoiceEffectsOnDelay))]
+    [HarmonyPrefix]
     private static void UpdateEffectsOnDelayPrefix(StartOfRound __instance)
     {
-        if (!Plugin.FixVoiceBindingAndRejoin.Value || __instance == null)
+        if (!Plugin.FixVoiceBindingAndRejoin.Value)
         {
             return;
         }
@@ -215,18 +160,19 @@ internal static class VoiceBindingPatches
         __instance.UpdatePlayerVoiceEffects();
     }
 
-    private static void NfgoPlayerStartTrackingPostfix()
-    {
-        if (!Plugin.FixVoiceBindingAndRejoin.Value || StartOfRound.Instance == null)
-        {
-            return;
-        }
+    [HarmonyPatch(typeof(NfgoPlayer), nameof(NfgoPlayer.StartTracking))]
+    [HarmonyPostfix]
+    private static void NfgoPlayerStartTrackingPostfix() => RefreshVoicesIfInRound();
 
-        StartOfRound.Instance.RefreshPlayerVoicePlaybackObjects();
-        StartOfRound.Instance.UpdatePlayerVoiceEffects();
-    }
+    [HarmonyPatch(typeof(NfgoPlayerModified), nameof(NfgoPlayerModified.StartTracking))]
+    [HarmonyPostfix]
+    private static void NfgoPlayerModifiedStartTrackingPostfix() => RefreshVoicesIfInRound();
 
-    private static void DissonancePlayerJoinedPostfix()
+    [HarmonyPatch(typeof(DissonanceComms), nameof(DissonanceComms.Net_PlayerJoined))]
+    [HarmonyPostfix]
+    private static void DissonancePlayerJoinedPostfix() => RefreshVoicesIfInRound();
+
+    private static void RefreshVoicesIfInRound()
     {
         if (!Plugin.FixVoiceBindingAndRejoin.Value || StartOfRound.Instance == null)
         {
@@ -250,7 +196,7 @@ internal static class VoiceBindingPatches
                     continue;
                 }
 
-                if (playerState.Playback is Dissonance.Audio.Playback.VoicePlayback playback)
+                if (playerState.Playback is VoicePlayback playback)
                 {
                     playback.ForceReset();
                     resetCount++;

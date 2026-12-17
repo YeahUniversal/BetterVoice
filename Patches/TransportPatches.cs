@@ -5,27 +5,11 @@ using Unity.Netcode;
 
 namespace BetterVoice.Patches;
 
+[HarmonyPatch(typeof(FacepunchTransport))]
 internal static class TransportPatches
 {
-    internal static void ApplyPatches(Harmony harmony)
-    {
-        var method = AccessTools.Method(
-            typeof(FacepunchTransport),
-            "NetworkDeliveryToSendType",
-            new[] { typeof(NetworkDelivery) });
-
-        if (method != null)
-        {
-            harmony.Patch(
-                method,
-                postfix: new HarmonyMethod(typeof(TransportPatches), nameof(NetworkDeliveryToSendTypePostfix)));
-        }
-        else
-        {
-            Plugin.Logger.LogWarning("Could not find FacepunchTransport.NetworkDeliveryToSendType; NoNagle patch skipped.");
-        }
-    }
-
+    [HarmonyPatch(nameof(FacepunchTransport.NetworkDeliveryToSendType), typeof(NetworkDelivery))]
+    [HarmonyPostfix]
     private static void NetworkDeliveryToSendTypePostfix(NetworkDelivery delivery, ref SendType __result)
     {
         if (!Plugin.DisableTransportNagle.Value)

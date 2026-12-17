@@ -69,36 +69,16 @@ public sealed class Plugin : BaseUnityPlugin
 
         if (Chainloader.PluginInfos.ContainsKey(LethalConfigGuid))
         {
-            try
-            {
-                LethalConfigCompat.Register();
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning($"Failed to register LethalConfig entries: {ex.Message}");
-            }
+            LethalConfigCompat.Register();
         }
 
         VoiceDiagnostics.ApplyDissonanceLogLevels();
         SteamP2PVoiceManager.EnsureInitialized();
 
         _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
-        AudioQualityPatches.ApplyPatches(_harmony);
-        PlaybackPatches.ApplyPatches(_harmony);
-        AudioFilterPatches.ApplyPatches(_harmony);
-        CapturePatches.ApplyPatches(_harmony);
-        TransportPatches.ApplyPatches(_harmony);
-        VoiceBindingPatches.ApplyPatches(_harmony);
-        DissonanceP2PPatches.ApplyPatches(_harmony);
+        _harmony.PatchAll(typeof(Plugin).Assembly);
 
-        int patchedCount = 0;
-        foreach (var method in _harmony.GetPatchedMethods())
-        {
-            patchedCount++;
-            Logger.LogDebug($"Patched: {method.DeclaringType?.Name}.{method.Name}");
-        }
-
-        Logger.LogInfo($"{MyPluginInfo.PLUGIN_GUID} v{MyPluginInfo.PLUGIN_VERSION} loaded ({patchedCount} patched methods).");
+        Logger.LogInfo($"{MyPluginInfo.PLUGIN_GUID} v{MyPluginInfo.PLUGIN_VERSION} loaded.");
     }
 
     private void BindConfig()

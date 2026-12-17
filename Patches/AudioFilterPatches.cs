@@ -4,6 +4,7 @@ using UnityEngine;
 
 namespace BetterVoice.Patches;
 
+[HarmonyPatch(typeof(OccludeAudio))]
 internal static class AudioFilterPatches
 {
     private sealed class CachedVoiceFlags
@@ -12,30 +13,6 @@ internal static class AudioFilterPatches
     }
 
     private static readonly ConditionalWeakTable<OccludeAudio, CachedVoiceFlags> VoiceCache = new();
-
-    private static readonly AccessTools.FieldRef<OccludeAudio, AudioLowPassFilter> LowPassFilterRef =
-        AccessTools.FieldRefAccess<OccludeAudio, AudioLowPassFilter>("lowPassFilter");
-
-    private static readonly AccessTools.FieldRef<OccludeAudio, AudioReverbFilter> ReverbFilterRef =
-        AccessTools.FieldRefAccess<OccludeAudio, AudioReverbFilter>("reverbFilter");
-
-    private static readonly AccessTools.FieldRef<OccludeAudio, bool> OccludedRef =
-        AccessTools.FieldRefAccess<OccludeAudio, bool>("occluded");
-
-    private static readonly AccessTools.FieldRef<OccludeAudio, AudioSource> ThisAudioRef =
-        AccessTools.FieldRefAccess<OccludeAudio, AudioSource>("thisAudio");
-
-    internal static void ApplyPatches(Harmony harmony)
-    {
-        var updateMethod = AccessTools.Method(typeof(OccludeAudio), "Update");
-        if (updateMethod != null)
-        {
-            harmony.Patch(
-                updateMethod,
-                prefix: new HarmonyMethod(typeof(AudioFilterPatches), nameof(OccludeAudioUpdatePrefix)),
-                postfix: new HarmonyMethod(typeof(AudioFilterPatches), nameof(OccludeAudioUpdatePostfix)));
-        }
-    }
 
     private static bool IsPlayerVoice(OccludeAudio instance)
     {
@@ -49,74 +26,65 @@ internal static class AudioFilterPatches
         return isPlayer;
     }
 
-    private static void OccludeAudioUpdatePrefix(OccludeAudio __instance, out float __state)
+    [HarmonyPatch(nameof(OccludeAudio.Update))]
+    [HarmonyPrefix]
+    private static void UpdatePrefix(OccludeAudio __instance, out float __state)
     {
         __state = -1f;
-        if (__instance == null || !IsPlayerVoice(__instance))
+        if (!IsPlayerVoice(__instance))
         {
             return;
         }
 
-        var lowPass = LowPassFilterRef(__instance);
-        if (lowPass != null)
+        if (__instance.lowPassFilter != null)
         {
-            __state = lowPass.cutoffFrequency;
+            __state = __instance.lowPassFilter.cutoffFrequency;
         }
     }
 
-    private static void OccludeAudioUpdatePostfix(OccludeAudio __instance, float __state)
+    [HarmonyPatch(nameof(OccludeAudio.Update))]
+    [HarmonyPostfix]
+    private static void UpdatePostfix(OccludeAudio __instance, float __state)
     {
-        if (__instance == null || __state < 0f || !IsPlayerVoice(__instance))
+        if (__state < 0f || !IsPlayerVoice(__instance))
         {
             return;
         }
 
-        var audioSource = ThisAudioRef(__instance);
+        var audioSource = __instance.thisAudio;
         if (audioSource != null && audioSource.isVirtual)
         {
             return;
         }
 
-        if (Plugin.DisableFacilityVoiceReverb.Value && __instance.useReverb)
+        if (Plugin.DisableFacilityVoiceReverb.Value && __instance.useReverb && __instance.reverbFilter != null)
         {
-            var reverb = ReverbFilterRef(__instance);
-            if (reverb != null)
-            {
-                reverb.enabled = false;
-            }
+            __instance.reverbFilter.enabled = false;
         }
 
-        if (__instance.overridingLowPass)
-        {
-            return;
-        }
-
-        var lowPass = LowPassFilterRef(__instance);
-        if (lowPass == null)
+        if (__instance.overridingLowPass || __instance.lowPassFilter == null)
         {
             return;
         }
 
         float clearCutoff = Plugin.ClearVoiceHighCutoffHz.Value;
-        bool isOccluded = OccludedRef(__instance);
-
-        if (!isOccluded)
+        if (!__instance.occluded)
         {
             if (clearCutoff > 10001f)
             {
-                lowPass.cutoffFrequency = Mathf.Lerp(__state, clearCutoff, Time.deltaTime * 8f);
+                __instance.lowPassFilter.cutoffFrequency = Mathf.Lerp(__state, clearCutoff, Time.deltaTime * 8f);
             }
             return;
         }
 
         float intensity = Plugin.WallOcclusionIntensity.Value;
-        if (intensity < 0.999f && StartOfRound.Instance != null && StartOfRound.Instance.audioListener != null && audioSource != null)
+        if (intensity < 0.999f && StartOfRound.Instance.audioListener != null && audioSource != null)
         {
             float dist = Vector3.Distance(StartOfRound.Instance.audioListener.transform.position, __instance.transform.position);
             float denom = dist / Mathf.Max(0.01f, audioSource.maxDistance / 2f);
             float vanillaTarget = denom > 0.0001f ? Mathf.Clamp(2500f / denom, 900f, 4000f) : 4000f;
             float blendedTarget = Mathf.Lerp(clearCutoff, vanillaTarget, intensity);
-            lowPass.cutoffFrequency = Mathf.Lerp(__state, blendedTarget, Time.deltaTime * 8f);
+            __instance.lowPassFilter.cutoffFrequency = Mathf.Lerp(__state, blendedTarget, Time.deltaTime * 8f);
         }
     }
 }

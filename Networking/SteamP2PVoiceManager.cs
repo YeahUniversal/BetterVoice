@@ -1,10 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
 using Dissonance.Integrations.Unity_NFGO;
 using Dissonance.Networking;
 using GameNetcodeStuff;
-using HarmonyLib;
 using Steamworks;
 using Steamworks.Data;
 using Unity.Netcode;
@@ -38,58 +36,15 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
 
     private static readonly float[] RetryBackoffScheduleSeconds = { 6f, 15f, 30f, 60f, 60f };
 
-    // Facepunch.Steamworks ConnectionInfo.Identity erroneously returns `address` instead of `identity`.
-    private static readonly FieldInfo ConnectionInfoIdentityField =
-        AccessTools.Field(typeof(ConnectionInfo), "identity");
-
-    private static readonly FieldInfo ConnectionInfoEndDebugField =
-        AccessTools.Field(typeof(ConnectionInfo), "endDebug");
-
-    // Reflection helpers for SteamNetworkingSockets.Internal.GetQuickConnectionStatus
-    private static readonly PropertyInfo SocketsInternalProp =
-        AccessTools.Property(typeof(SteamNetworkingSockets), "Internal");
-
-    private static readonly Type QuickStatusType =
-        typeof(Connection).Assembly.GetType("Steamworks.Data.SteamNetworkingQuickConnectionStatus");
-
-    private static readonly MethodInfo GetQuickStatusMethod =
-        SocketsInternalProp != null && QuickStatusType != null
-            ? AccessTools.Method(
-                SocketsInternalProp.PropertyType,
-                "GetQuickConnectionStatus",
-                new[] { typeof(Connection), QuickStatusType.MakeByRefType() })
-            : null;
-
-    private static readonly FieldInfo QuickPingField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "Ping") : null;
-    private static readonly FieldInfo QuickQualLocalField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "ConnectionQualityLocal") : null;
-    private static readonly FieldInfo QuickQualRemoteField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "ConnectionQualityRemote") : null;
-    private static readonly FieldInfo QuickOutPpsField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "OutPacketsPerSec") : null;
-    private static readonly FieldInfo QuickInPpsField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "InPacketsPerSec") : null;
-    private static readonly FieldInfo QuickPendingUnrelField = QuickStatusType != null ? AccessTools.Field(QuickStatusType, "CbPendingUnreliable") : null;
-
+    // Facepunch.Steamworks ConnectionInfo.Identity returns `address` instead of `identity`.
     private static SteamId GetRealRemoteSteamId(in ConnectionInfo info)
     {
-        if (ConnectionInfoIdentityField != null &&
-            ConnectionInfoIdentityField.GetValue(info) is NetIdentity realIdentity)
-        {
-            if (realIdentity.SteamId.Value != 0)
-            {
-                return realIdentity.SteamId;
-            }
-        }
-        return info.Identity.SteamId;
+        return info.identity.SteamId.Value != 0 ? info.identity.SteamId : info.Identity.SteamId;
     }
 
     private static string GetEndDebug(in ConnectionInfo info)
     {
-        try
-        {
-            return ConnectionInfoEndDebugField?.GetValue(info) as string ?? string.Empty;
-        }
-        catch
-        {
-            return string.Empty;
-        }
+        return info.endDebug ?? string.Empty;
     }
 
     internal static SteamP2PVoiceManager Instance { get; private set; }
@@ -432,35 +387,20 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
 
     private static void TryReadQuickStatus(Connection conn, ref P2PPeerDiagnostics diag)
     {
-        if (!SteamClient.IsValid || conn.Id == 0 || SocketsInternalProp == null || GetQuickStatusMethod == null || QuickStatusType == null)
+        if (!SteamClient.IsValid || conn.Id == 0 || SteamNetworkingSockets.Internal == null)
         {
             return;
         }
 
-        try
+        SteamNetworkingQuickConnectionStatus status = default;
+        if (SteamNetworkingSockets.Internal.GetQuickConnectionStatus(conn, ref status))
         {
-            object internalSockets = SocketsInternalProp.GetValue(null);
-            if (internalSockets == null)
-            {
-                return;
-            }
-
-            object stats = Activator.CreateInstance(QuickStatusType);
-            object[] args = { conn, stats };
-            if (GetQuickStatusMethod.Invoke(internalSockets, args) is bool ok && ok && args[1] != null)
-            {
-                object updated = args[1];
-                if (QuickPingField?.GetValue(updated) is int ping) diag.PingMs = ping;
-                if (QuickQualLocalField?.GetValue(updated) is float ql) diag.QualityLocal = ql;
-                if (QuickQualRemoteField?.GetValue(updated) is float qr) diag.QualityRemote = qr;
-                if (QuickOutPpsField?.GetValue(updated) is float outPps) diag.OutPacketsPerSec = outPps;
-                if (QuickInPpsField?.GetValue(updated) is float inPps) diag.InPacketsPerSec = inPps;
-                if (QuickPendingUnrelField?.GetValue(updated) is int pend) diag.PendingUnreliableBytes = pend;
-            }
-        }
-        catch
-        {
-            // Ignore reflection/Steamworks status failures
+            diag.PingMs = status.Ping;
+            diag.QualityLocal = status.ConnectionQualityLocal;
+            diag.QualityRemote = status.ConnectionQualityRemote;
+            diag.OutPacketsPerSec = status.OutPacketsPerSec;
+            diag.InPacketsPerSec = status.InPacketsPerSec;
+            diag.PendingUnreliableBytes = status.CbPendingUnreliable;
         }
     }
 
@@ -813,17 +753,7 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         msg[5] = (byte)(localId & 0xFF);
         msg[6] = (byte)((localId >> 8) & 0xFF);
 
-        try
-        {
-            conn.SendMessage(msg, SendType.Reliable);
-        }
-        catch (Exception ex)
-        {
-            if (Plugin.LogP2PEvents.Value)
-            {
-                Plugin.Logger.LogWarning($"Failed to send P2P Hello on ConnId={conn.Id}: {ex.Message}");
-            }
-        }
+        conn.SendMessage(msg, SendType.Reliable);
     }
 
     private unsafe void HandleRawMessage(Connection conn, SteamId senderId, IntPtr data, int size)
@@ -953,11 +883,6 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
         return false;
     }
 
-    /// <summary>
-    /// Routes Dissonance P2P voice packets directly to peers with verified Steam SDR tunnels.
-    /// Returns true if all destinations were handled via P2P (caller should skip Netcode host relay).
-    /// Returns false if some or all destinations remain in <paramref name="destinations"/> for host relay fallback.
-    /// </summary>
     internal bool TrySendP2P(NfgoClient client, List<ClientInfo<NfgoConn?>> destinations, ArraySegment<byte> packet, bool reliable)
     {
         if (!Plugin.EnableSteamP2PVoice.Value ||
@@ -1004,56 +929,37 @@ internal sealed class SteamP2PVoiceManager : MonoBehaviour
                     _countersByConnId[conn.Id] = counters;
                 }
 
-                try
+                Result res = conn.SendMessage(_sendScratch, 0, totalLen, sendType);
+                if (res == Result.OK)
                 {
-                    Result res = conn.SendMessage(_sendScratch, 0, totalLen, sendType);
-                    if (res == Result.OK)
-                    {
-                        counters.SentPackets++;
-                        counters.ConsecutiveSendFailures = 0;
-                        handledP2PCount++;
-                        continue;
-                    }
-
-                    counters.SendErrors++;
-                    counters.ConsecutiveSendFailures++;
-
-                    bool fatal = res == Result.NoConnection ||
-                                 res == Result.InvalidParam ||
-                                 counters.ConsecutiveSendFailures >= MaxConsecutiveSendFailuresBeforeDrop;
-
-                    if (fatal)
-                    {
-                        if (Plugin.LogP2PEvents.Value)
-                        {
-                            Plugin.Logger.LogWarning($"P2P send failed ({res}, consecutive={counters.ConsecutiveSendFailures}) for DissonanceId={dest.PlayerId}; dropping P2P binding and falling back to host relay.");
-                        }
-                        _dissonanceIdToConn.Remove(dest.PlayerId);
-                        _relayFallbackScratch.Add(dest);
-                    }
-                    else
-                    {
-                        // Do NOT flip-flop a single transient unreliable packet onto Host Relay (causes out-of-order jitter/holes);
-                        // let Opus In-Band FEC recover a single skipped frame instead.
-                        handledP2PCount++;
-                    }
+                    counters.SentPackets++;
+                    counters.ConsecutiveSendFailures = 0;
+                    handledP2PCount++;
                     continue;
                 }
-                catch
+
+                counters.SendErrors++;
+                counters.ConsecutiveSendFailures++;
+
+                bool fatal = res == Result.NoConnection ||
+                             res == Result.InvalidParam ||
+                             counters.ConsecutiveSendFailures >= MaxConsecutiveSendFailuresBeforeDrop;
+
+                if (fatal)
                 {
-                    counters.SendErrors++;
-                    counters.ConsecutiveSendFailures++;
-                    if (counters.ConsecutiveSendFailures >= MaxConsecutiveSendFailuresBeforeDrop)
+                    if (Plugin.LogP2PEvents.Value)
                     {
-                        _dissonanceIdToConn.Remove(dest.PlayerId);
-                        _relayFallbackScratch.Add(dest);
+                        Plugin.Logger.LogWarning($"P2P send failed ({res}, consecutive={counters.ConsecutiveSendFailures}) for DissonanceId={dest.PlayerId}; dropping P2P binding and falling back to host relay.");
                     }
-                    else
-                    {
-                        handledP2PCount++;
-                    }
-                    continue;
+                    _dissonanceIdToConn.Remove(dest.PlayerId);
+                    _relayFallbackScratch.Add(dest);
                 }
+                else
+                {
+                    // Avoid flip-flopping a single transient packet onto host relay; let Opus FEC cover it.
+                    handledP2PCount++;
+                }
+                continue;
             }
 
             _relayFallbackScratch.Add(dest);
