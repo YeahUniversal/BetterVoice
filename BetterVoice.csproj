@@ -4,24 +4,24 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>BetterVoice</AssemblyName>
     <Product>BetterVoice</Product>
-    <Version>1.1.1</Version>
+    <Version>1.1.2</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>latest</LangVersion>
     <RestoreAdditionalProjectSources>
       https://api.nuget.org/v3/index.json;
       https://nuget.bepinex.dev/v3/index.json;
-      https://nuget.samboy.dev/v3/index.json
+      https://nuget.windows10ce.com/nuget/v3/index.json
     </RestoreAdditionalProjectSources>
     <RootNamespace>BetterVoice</RootNamespace>
     <LethalCompanyDir Condition="'$(LethalCompanyDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Lethal Company</LethalCompanyDir>
-    <LethalConfigPath Condition="'$(LethalConfigPath)' == '' and Exists('$(AppData)\com.kesomannen.gale\lethal-company\profiles\Default\BepInEx\plugins\AinaVT-LethalConfig\LethalConfig\LethalConfig.dll')">$(AppData)\com.kesomannen.gale\lethal-company\profiles\Default\BepInEx\plugins\AinaVT-LethalConfig\LethalConfig\LethalConfig.dll</LethalConfigPath>
-    <LethalConfigPath Condition="'$(LethalConfigPath)' == '' and Exists('$(AppData)\com.kesomannen.gale\cache\AinaVT-LethalConfig\1.4.6\BepInEx\plugins\AinaVT-LethalConfig\LethalConfig\LethalConfig.dll')">$(AppData)\com.kesomannen.gale\cache\AinaVT-LethalConfig\1.4.6\BepInEx\plugins\AinaVT-LethalConfig\LethalConfig\LethalConfig.dll</LethalConfigPath>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="BepInEx.Analyzers" Version="1.*" PrivateAssets="all" />
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
     <PackageReference Include="BepInEx.Core" Version="5.*" />
     <PackageReference Include="BepInEx.PluginInfoProps" Version="2.*" />
+    <PackageReference Include="AinaVT-LethalConfig" Version="1.4.6" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework.TrimEnd(`0123456789`))' == 'net'">
@@ -29,19 +29,19 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Reference Include="Assembly-CSharp">
+    <Reference Include="Assembly-CSharp" Publicize="true">
       <HintPath>$(LethalCompanyDir)\Lethal Company_Data\Managed\Assembly-CSharp.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="DissonanceVoip">
+    <Reference Include="DissonanceVoip" Publicize="true">
       <HintPath>$(LethalCompanyDir)\Lethal Company_Data\Managed\DissonanceVoip.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Facepunch Transport for Netcode for GameObjects">
+    <Reference Include="Facepunch Transport for Netcode for GameObjects" Publicize="true">
       <HintPath>$(LethalCompanyDir)\Lethal Company_Data\Managed\Facepunch Transport for Netcode for GameObjects.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Facepunch.Steamworks.Win64">
+    <Reference Include="Facepunch.Steamworks.Win64" Publicize="true">
       <HintPath>$(LethalCompanyDir)\Lethal Company_Data\Managed\Facepunch.Steamworks.Win64.dll</HintPath>
       <Private>false</Private>
     </Reference>
@@ -63,10 +63,6 @@
     </Reference>
     <Reference Include="UnityEngine.PhysicsModule">
       <HintPath>$(LethalCompanyDir)\Lethal Company_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="LethalConfig" Condition="'$(LethalConfigPath)' != ''">
-      <HintPath>$(LethalConfigPath)</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
